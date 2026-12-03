@@ -174,6 +174,12 @@ private final class SDKServer {
         let done = DispatchSemaphore(value: 0), request = SDKRequest()
         var result: Result<Any,Error>?
         let method = String(first[0]), path = String(first[1])
+        // The process's own memory needs no UI, so a busy main thread or a screen in the background does not hide it.
+        if method == "GET" && path == "/memory" {
+            if let bytes = Self.physicalFootprint() { respond(fd,200,["value":["footprint":bytes]]) }
+            else { respond(fd,422,["error":"iOS did not report this app's memory","code":"OPERATION_FAILED"]) }
+            return
+        }
         DispatchQueue.main.async {
             guard request.begin() else { return }
             result = Result { try self.handle(method,path,body) }; done.signal()
@@ -188,6 +194,16 @@ private final class SDKServer {
             respond(fd,422,["error":e?.message ?? "SDK operation failed","code":e?.code ?? "OPERATION_FAILED"])
         case nil: respond(fd,500,["error":"SDK operation failed"])
         }
+    }
+    /// iOS shows a process's memory only to that process. This is the number Xcode's memory gauge and the Simulator's
+    /// `footprint` report (phys_footprint), and the one iOS compares with the app's memory limit.
+    static func physicalFootprint() -> UInt64? {
+        var info = task_vm_info_data_t()
+        var count = mach_msg_type_number_t(MemoryLayout<task_vm_info_data_t>.size / MemoryLayout<natural_t>.size)
+        let result = withUnsafeMutablePointer(to: &info) {
+            $0.withMemoryRebound(to: integer_t.self, capacity: Int(count)) { task_info(mach_task_self_, task_flavor_t(TASK_VM_INFO), $0, &count) }
+        }
+        return result == KERN_SUCCESS ? info.phys_footprint : nil
     }
     private func respond(_ fd: Int32,_ status: Int,_ body: [String:Any]) {
         guard let payload = try? JSONSerialization.data(withJSONObject: body) else { return }
@@ -232,10 +248,11 @@ private final class SDKServer {
         let ready = UIApplication.shared.applicationState == .active && !views.isEmpty
         if method == "GET" && path == "/status" {
             let supported = !views.isEmpty && !views.contains(where: hasUnsupportedUI)
-            return ["product":"e2e-studio-inapp-sdk","protocol":1,"version":"0.3.4","platform":"ios",
+            let ui = supported ? ["hierarchy","tap","tap-check","type","clear","keyboard-hide"] + (bindAddress == nil ? [] : ["screenshot","swipe","alert"]) : []
+            return ["product":"e2e-studio-inapp-sdk","protocol":1,"version":"0.3.5","platform":"ios",
                     "revision":"usb-tunnel.6",
                     "appId":Bundle.main.bundleIdentifier ?? "", "ready":ready,
-                    "capabilities":supported ? ["hierarchy","tap","tap-check","type","clear","keyboard-hide"] + (bindAddress == nil ? [] : ["screenshot","swipe","alert"]) : []] as [String:Any]
+                    "capabilities":ui + ["memory"]] as [String:Any]
         }
         if method == "GET" && path == "/diagnostics" {
             return ["fields": views.flatMap { diagnosticFields($0) }]
