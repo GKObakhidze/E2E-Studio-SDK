@@ -232,7 +232,7 @@ private final class SDKServer {
         let ready = UIApplication.shared.applicationState == .active && !views.isEmpty
         if method == "GET" && path == "/status" {
             let supported = !views.isEmpty && !views.contains(where: hasUnsupportedUI)
-            return ["product":"e2e-studio-inapp-sdk","protocol":1,"version":"0.3.3","platform":"ios",
+            return ["product":"e2e-studio-inapp-sdk","protocol":1,"version":"0.3.4","platform":"ios",
                     "revision":"usb-tunnel.6",
                     "appId":Bundle.main.bundleIdentifier ?? "", "ready":ready,
                     "capabilities":supported ? ["hierarchy","tap","tap-check","type","clear","keyboard-hide"] + (bindAddress == nil ? [] : ["screenshot","swipe","alert"]) : []] as [String:Any]
@@ -301,13 +301,25 @@ private final class SDKServer {
         guard let data = image.pngData() else { throw SDKError("Could not capture the app") }
         return data.base64EncodedString()
     }
-    /// Activates a button of the app's own alert through accessibility. False means no such alert or button.
+    /// Presses a button of the app's own alert. False means no such alert or button yet, and nothing was done; Studio asks again.
     @MainActor private func acceptAlert(_ views: [UIWindow], _ body: [String:Any]) -> Bool {
         guard let name = body["name"] as? String, !name.isEmpty else { return false }
         for window in views {
             var top = window.rootViewController
             while let next = top?.presentedViewController { top = next }
-            guard let alert = top as? UIAlertController, alert.actions.contains(where: { $0.title == name }) else { continue }
+            guard let alert = top as? UIAlertController, let action = alert.actions.first(where: { $0.title == name }) else { continue }
+            // UIKit ignores a dismissal while the alert is still appearing (it calls the completion anyway), and a tap does nothing then.
+            guard action.isEnabled, !alert.isBeingPresented, !alert.isBeingDismissed, alert.transitionCoordinator == nil,
+                  let presenter = alert.presentingViewController else { return false }
+            // iOS 26 alert buttons refuse accessibilityActivate(), and UIKit has no public way to choose an action. Like a tap: the
+            // alert closes, then the action's handler runs. "handler" is UIAlertAction's private block property (since iOS 8, Debug only).
+            let key = NSSelectorFromString("handler")
+            if action.responds(to: key) {
+                typealias Handler = @convention(block) (UIAlertAction) -> Void
+                let handler = (action.value(forKey: "handler") as AnyObject?).map { unsafeBitCast($0, to: Handler.self) }
+                presenter.dismiss(animated: true) { handler?(action) }
+                return true
+            }
             var seen = Set<ObjectIdentifier>()
             func press(_ object: NSObject, _ depth: Int) -> Bool {
                 guard depth < 40, seen.insert(ObjectIdentifier(object)).inserted else { return false }
