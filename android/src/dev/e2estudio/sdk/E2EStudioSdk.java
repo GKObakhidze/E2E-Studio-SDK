@@ -34,7 +34,10 @@ public final class E2EStudioSdk implements Application.ActivityLifecycleCallback
         current = new WeakReference<>(a);
         String t = a.getIntent().getStringExtra("e2e.sdk.token");
         int port = a.getIntent().getIntExtra("e2e.sdk.port",0);
-        if (t != null && t.length() >= 32 && port >= 1024 && port <= 65535 && server == null) start(port,t);
+        if (t != null && t.length() >= 32 && port >= 1024 && port <= 65535 && server == null) {
+            E2ENetwork.sessionStarted("off".equalsIgnoreCase(a.getIntent().getStringExtra("e2e.sdk.network")), a.getIntent().getStringExtra("e2e.sdk.mocks"));
+            start(port,t);
+        }
     }
     public void onActivityResumed(Activity a) { current = new WeakReference<>(a); }
     public void onActivityPaused(Activity a) {}
@@ -82,6 +85,19 @@ public final class E2EStudioSdk implements Application.ActivityLifecycleCallback
         byte[] bytes=new byte[size];int read=0;
         while(read<size){int n=in.read(bytes,read,size-read);if(n<0)throw new EOFException();read+=n;}
         JSONObject body=size==0?new JSONObject():new JSONObject(new String(bytes,StandardCharsets.UTF_8));
+        // The app's requests need no UI thread: a screen that waits for a request must not hide that request.
+        if(first[0].equals("GET")&&(first[1].equals("/network")||first[1].startsWith("/network?"))) {
+            if(!E2ENetwork.observing()) { respond(socket,422,new JSONObject().put("error","Network observation is off in this launch").put("code","OPERATION_FAILED"));return; }
+            long after=0;
+            for(String pair:first[1].substring(first[1].indexOf('?')+1).split("&")) if(pair.startsWith("after="))try{after=Long.parseLong(pair.substring(6));}catch(NumberFormatException ignored){}
+            respond(socket,200,new JSONObject().put("value",E2ENetwork.page(after)));return;
+        }
+        // The test's mock() and blockRequest() lines, the whole list each time.
+        if(first[0].equals("POST")&&first[1].equals("/network/mocks")) {
+            if(!E2ENetwork.observing()) { respond(socket,422,new JSONObject().put("error","Network observation is off in this launch").put("code","OPERATION_FAILED"));return; }
+            E2ENetwork.setMocks(body.optJSONArray("mocks"));
+            respond(socket,200,new JSONObject().put("value",true));return;
+        }
         try {
             final String method=first[0],path=first[1];
             Object value=onMain(new Callable<Object>() { public Object call() throws Exception { return handle(method,path,body); } });
@@ -111,8 +127,10 @@ public final class E2EStudioSdk implements Application.ActivityLifecycleCallback
             Activity a=current.get();View v=a==null?null:a.getWindow().getDecorView();
             boolean nativeViews=v!=null&&!hasCompose(v);
             JSONArray caps=nativeViews?new JSONArray(new String[]{"hierarchy","tap","type","clear","keyboard-hide"}):new JSONArray();
-            return new JSONObject().put("product","e2e-studio-inapp-sdk").put("protocol",1).put("version","0.3.5")
-                .put("platform","android").put("appId",app.getPackageName()).put("capabilities",caps).put("ready",a!=null&&a.hasWindowFocus());
+            if(E2ENetwork.observing())caps.put("network").put("mock");
+            return new JSONObject().put("product","e2e-studio-inapp-sdk").put("protocol",1).put("version","0.4.0")
+                .put("platform","android").put("appId",app.getPackageName()).put("capabilities",caps).put("ready",a!=null&&a.hasWindowFocus())
+                .put("networkLibraries",E2ENetwork.hooked()?new JSONArray().put("okhttp"):new JSONArray());
         }
         View root=root();
         if(hasCompose(root))throw new Exception("UNSUPPORTED_UI: Compose/WebView requires System Driver in SDK 0.1");

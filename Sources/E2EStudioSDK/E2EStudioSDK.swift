@@ -37,6 +37,7 @@ public enum E2EStudioSDK {
         let env = ProcessInfo.processInfo.environment
         guard server == nil, let token = env["E2E_SDK_TOKEN"], token.utf8.count >= 32,
               let port = env["E2E_SDK_PORT"].flatMap(UInt16.init), port >= 1024 else { return }
+        E2ENetwork.installIfRequested() // Already done at startup in the package; an app that calls this itself gets it here.
         let bind = env["E2E_SDK_BIND"].flatMap { $0.isEmpty ? nil : $0 }
         if bind != nil { enableAccessibilityTree() }
         let instance = SDKServer(port: port, token: token, bindAddress: bind)
@@ -175,6 +176,20 @@ private final class SDKServer {
         var result: Result<Any,Error>?
         let method = String(first[0]), path = String(first[1])
         // The process's own memory needs no UI, so a busy main thread or a screen in the background does not hide it.
+        // The app's requests are kept off the main thread too: a screen that waits for a request must not hide that request.
+        if method == "GET" && (path == "/network" || path.hasPrefix("/network?")) {
+            guard E2ENetwork.installed else { respond(fd,422,["error":"Network observation is off in this launch","code":"OPERATION_FAILED"]); return }
+            let after = URLComponents(string: path)?.queryItems?.first { $0.name == "after" }?.value.flatMap { Int64($0) } ?? 0
+            respond(fd,200,["value":E2ENetwork.page(after: after)])
+            return
+        }
+        // The test's mock() and blockRequest() lines, the whole list each time.
+        if method == "POST" && path == "/network/mocks" {
+            guard E2ENetwork.installed else { respond(fd,422,["error":"Network observation is off in this launch","code":"OPERATION_FAILED"]); return }
+            E2ENetwork.setMocks(body["mocks"] as? [[String: Any]] ?? [])
+            respond(fd,200,["value":true])
+            return
+        }
         if method == "GET" && path == "/memory" {
             if let bytes = Self.physicalFootprint() { respond(fd,200,["value":["footprint":bytes]]) }
             else { respond(fd,422,["error":"iOS did not report this app's memory","code":"OPERATION_FAILED"]) }
@@ -249,10 +264,10 @@ private final class SDKServer {
         if method == "GET" && path == "/status" {
             let supported = !views.isEmpty && !views.contains(where: hasUnsupportedUI)
             let ui = supported ? ["hierarchy","tap","tap-check","type","clear","keyboard-hide"] + (bindAddress == nil ? [] : ["screenshot","swipe","alert"]) : []
-            return ["product":"e2e-studio-inapp-sdk","protocol":1,"version":"0.3.5","platform":"ios",
+            return ["product":"e2e-studio-inapp-sdk","protocol":1,"version":"0.4.0","platform":"ios",
                     "revision":"usb-tunnel.6",
                     "appId":Bundle.main.bundleIdentifier ?? "", "ready":ready,
-                    "capabilities":ui + ["memory"]] as [String:Any]
+                    "capabilities":ui + ["memory"] + (E2ENetwork.installed ? ["network", "mock"] : [])] as [String:Any]
         }
         if method == "GET" && path == "/diagnostics" {
             return ["fields": views.flatMap { diagnosticFields($0) }]

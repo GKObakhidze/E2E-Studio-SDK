@@ -1,14 +1,15 @@
-// E2E Studio SDK 0.3.5 — MIT. Apply once in an Android application module.
-// Adds a Debug-only dependency; never changes application source or repository settings.
+// E2E Studio SDK 0.4.0 — MIT. Apply once in an Android application module.
+// Adds a Debug-only dependency; never changes application source or repository settings. In Debug builds it also hands each
+// OkHttpClient to the SDK (one call in okhttp3.OkHttpClient's constructor), so Studio sees the app's requests.
 import java.nio.channels.FileChannel
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
 import java.nio.file.StandardOpenOption
 import java.security.MessageDigest
 
-final String sdkVersion = '0.3.5'
-final String sdkHash = '8c593c7a4c7e866bd48b65b3a7a43a009dfc07cac1107f0f8e0b603184c6ef90'
-final String sdkUrl = 'https://raw.githubusercontent.com/GKObakhidze/E2E-Studio-SDK/v0.3.5/maven/io/github/gkobakhidze/e2e-studio-sdk/0.3.5/e2e-studio-sdk-0.3.5.aar'
+final String sdkVersion = '0.4.0'
+final String sdkHash = '04b8e794ff0739b33f76ec1c5e180e88a139e99b0fc168334aa592f132893d23'
+final String sdkUrl = 'https://raw.githubusercontent.com/GKObakhidze/E2E-Studio-SDK/v0.4.0/maven/io/github/gkobakhidze/e2e-studio-sdk/0.4.0/e2e-studio-sdk-0.4.0.aar'
 final String marker = 'dev.e2estudio.sdk.configuredVersion'
 if (project.extensions.extraProperties.has(marker)) {
     if (project.extensions.extraProperties.get(marker) != sdkVersion)
@@ -50,7 +51,86 @@ def configureSdk = {
     }
     project.dependencies.add('debugImplementation', project.files(archive))
 }
-project.pluginManager.withPlugin('com.android.application') { configureSdk() }
+// SDK 0.4: in Debug builds OkHttpClient's constructor hands its builder to dev.e2estudio.sdk.E2ENetwork, which adds the
+// interceptor that reports the app's requests to Studio. AGP rewrites only okhttp3.OkHttpClient, through its instrumentation
+// API. A script plugin cannot see AGP's classes, and Gradle caches only classes it can trace to a known class loader, so the
+// three small classes below are compiled once (cached in Gradle's cache) and defined in AGP's own class loader.
+def hookSourceFor = { String hookName -> """package com.android.build.api.instrumentation;
+import org.objectweb.asm.*;
+public abstract class ${hookName}Hook implements AsmClassVisitorFactory<InstrumentationParameters.None> {
+    public ClassVisitor createClassVisitor(ClassContext context, ClassVisitor next) { return new ${hookName}Class(next); }
+    public boolean isInstrumentable(ClassData data) { return data.getClassName().equals("okhttp3.OkHttpClient"); }
+}
+class ${hookName}Class extends ClassVisitor {
+    ${hookName}Class(ClassVisitor next) { super(Opcodes.ASM9, next); }
+    public MethodVisitor visitMethod(int access, String name, String descriptor, String signature, String[] exceptions) {
+        MethodVisitor visitor = super.visitMethod(access, name, descriptor, signature, exceptions);
+        return name.equals("<init>") && descriptor.equals("(Lokhttp3/OkHttpClient\$Builder;)V") ? new ${hookName}Init(visitor) : visitor;
+    }
+}
+/** Right after super(), before any field is read from the builder. */
+class ${hookName}Init extends MethodVisitor {
+    private boolean handed;
+    ${hookName}Init(MethodVisitor next) { super(Opcodes.ASM9, next); }
+    public void visitMethodInsn(int opcode, String owner, String name, String descriptor, boolean isInterface) {
+        super.visitMethodInsn(opcode, owner, name, descriptor, isInterface);
+        if (!handed && opcode == Opcodes.INVOKESPECIAL && owner.equals("java/lang/Object") && name.equals("<init>")) {
+            handed = true;
+            super.visitVarInsn(Opcodes.ALOAD, 1);
+            super.visitMethodInsn(Opcodes.INVOKESTATIC, "dev/e2estudio/sdk/E2ENetwork", "okhttp", "(Ljava/lang/Object;)V", false);
+        }
+    }
+}
+""" }
+// Named after its own source, so a Gradle daemon or cache never reuses classes of a changed hook.
+final String hookName = "E2EStudioSdk" + MessageDigest.getInstance('SHA-256').digest(hookSourceFor('E2EStudioSdk').getBytes('UTF-8')).encodeHex().toString().take(12)
+final String hookSource = hookSourceFor(hookName)
+
+/** Defines [bytes] next to [neighbour], in its class loader and package; statically compiled, so the lookup is this class's own. */
+@groovy.transform.CompileStatic
+class E2EStudioSdkClassDefiner {
+    static void define(Class<?> neighbour, byte[] bytes) {
+        java.lang.invoke.MethodHandles.privateLookupIn(neighbour, java.lang.invoke.MethodHandles.lookup()).defineClass(bytes)
+    }
+}
+
+def okHttpHook = { ClassLoader agp ->
+    String pkg = 'com.android.build.api.instrumentation'
+    try { return agp.loadClass("${pkg}.${hookName}Hook") } catch (ClassNotFoundException ignored) { /* first build in this daemon */ }
+    Class<?> neighbour = agp.loadClass("${pkg}.InstrumentationScope")
+    def folder = new File(project.gradle.gradleUserHomeDir, "caches/e2e-studio-sdk/okhttp-hook/${hookName}")
+    def classes = ['Init', 'Class', 'Hook'].collect { new File(folder, "${pkg.replace('.', '/')}/${hookName}${it}.class") }
+    if (!folder.mkdirs() && !folder.isDirectory()) throw new GradleException('Cannot create the E2E Studio SDK cache')
+    FileChannel.open(new File(folder, '.compile.lock').toPath(), StandardOpenOption.CREATE, StandardOpenOption.WRITE).withCloseable { channel ->
+        channel.lock().withCloseable {
+            if (classes.every { it.isFile() }) return
+            def compiler = javax.tools.ToolProvider.systemJavaCompiler
+            if (compiler == null) throw new GradleException('E2E Studio SDK needs Gradle to run on a JDK to report API calls')
+            def source = new File(folder, "${hookName}Hook.java")
+            source.text = hookSource
+            def classpath = [neighbour, agp.loadClass('org.objectweb.asm.ClassVisitor')]
+                .collect { new File(it.protectionDomain.codeSource.location.toURI()).path }.join(File.pathSeparator)
+            def errors = new ByteArrayOutputStream()
+            if (compiler.run(null, null, errors, '-nowarn', '-proc:none', '-cp', classpath, '-d', folder.path, source.path) != 0)
+                throw new GradleException("E2E Studio SDK could not prepare its OkHttp hook:\n${errors}")
+        }
+    }
+    classes.each { file -> try { E2EStudioSdkClassDefiner.define(neighbour, file.bytes) } catch (LinkageError alreadyDefined) {} }
+    return agp.loadClass("${pkg}.${hookName}Hook")
+}
+
+def instrumentOkHttp = {
+    def components = project.extensions.getByName('androidComponents')
+    def agp = project.plugins.getPlugin('com.android.application').getClass().classLoader
+    def hook = okHttpHook(agp)
+    def scope = Enum.valueOf(agp.loadClass('com.android.build.api.instrumentation.InstrumentationScope'), 'ALL')
+    def frames = Enum.valueOf(agp.loadClass('com.android.build.api.instrumentation.FramesComputationMode'), 'COMPUTE_FRAMES_FOR_INSTRUMENTED_METHODS')
+    components.onVariants(components.selector().withBuildType('debug')) { variant ->
+        variant.instrumentation.transformClassesWith(hook, scope) { }
+        variant.instrumentation.setAsmFramesComputationMode(frames)
+    }
+}
+project.pluginManager.withPlugin('com.android.application') { configureSdk(); instrumentOkHttp() }
 project.afterEvaluate {
     if (!project.plugins.hasPlugin('com.android.application'))
         throw new GradleException('Apply E2E Studio SDK in an Android application module, after the Android plugin')

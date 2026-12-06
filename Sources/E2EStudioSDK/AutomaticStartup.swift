@@ -11,6 +11,8 @@ public func e2eStudioSDKAutomaticStart() {
     }
     guard let token = environment["E2E_SDK_TOKEN"], token.utf8.count >= 32,
           let port = environment["E2E_SDK_PORT"].flatMap(UInt16.init), port >= 1024 else { return }
+    // Before the app's own code makes its sessions; the server waits for the main queue.
+    E2ENetwork.installIfRequested()
     DispatchQueue.main.async { E2EStudioSDK.startIfRequested() }
     #endif
 }
